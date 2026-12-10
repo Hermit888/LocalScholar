@@ -1,6 +1,108 @@
 # Overview
 LocalScholar is a fully locally deployed academic paper retrieval and question-answering system; it handles the entire process from retrieval to generation without relying on any external large model APIs.
 
+# File Structure
+```
+LocalScholar/
+├── db/                                         # PostgreSQL schema
+│   ├── schema.sql                              # CREATE TABLE / indexes (safe to re-run)
+│   └── init_db.py                              # Apply schema.sql from Python
+│
+├── ingestion/                                  # Offline: fetch papers and build the index
+│   ├── arxiv_client.py                         # Pull metadata from the arXiv API
+│   ├── ss_enricher.py                          # Add citation count and venue from Semantic Scholar
+│   ├── ingestor.py                             # Write arXiv metadata into PostgreSQL
+│   └── embedder.py                             # Encode title+abstract (SPECTER2 proximity) into Qdrant
+│
+├── discovery/                                  # Online: turn a natural-language query into a paper list
+│   ├── query2json.py                           # Qwen3.5-2B: query → topics, category, dates, num_results
+│   ├── retriever.py                            # BM25 + SPECTER2 adhoc_query + RRF (top 50)
+│   ├── reranker.py                             # Cross-encoder second-stage ranking
+│   ├── summary_retrieval.py                    # Per-paper 2–3 sentence summary and display card
+│   └── discovery.py                            # Orchestrates the four steps above
+│
+├── question_answer/                            # QA layer (not implemented yet)
+│
+├── test/                                       # Smoke tests, one file per module
+│
+├── data/                                       # Local Qdrant storage (gitignored)
+├── .env                                        # Postgres, Ollama, Qdrant, model ids (gitignored)
+├── requirements.txt
+└── README.md
+```
+
+# Pipeline
+
+Two stages. Ingestion runs offline and fills the stores. Discovery runs on each user query and only reads those stores.
+
+## 1. Ingestion (offline)
+
+```
+arXiv API
+    │  title, abstract, authors, dates, category, doi, pdf url
+    ▼
+ingestion/arxiv_client.py
+    │
+    ▼
+ingestion/ingestor.py  ──────────►  PostgreSQL  (papers table)
+                                        │
+                    ┌───────────────────┴────────────────────┐
+                    ▼                                        ▼
+        ingestion/ss_enricher.py                 ingestion/embedder.py
+        Semantic Scholar                          SPECTER2 proximity adapter
+        citation_count, venue                     title [SEP] abstract → 768-d
+                    │                                        │
+                    ▼                                        ▼
+              PostgreSQL                              Qdrant
+              (same papers row)                       collection: papers_abstract
+```
+
+`embedder.py` and `retriever.py` share the same UUID5 point id derived from `arxiv_id`, so a paper in PostgreSQL and its vector in Qdrant always refer to the same row.
+
+## 2. Discovery (online)
+
+```
+User query  (Chinese or English)
+    │
+    ▼
+discovery/query2json.py          Ollama / Qwen3.5-2B, non-thinking
+    │  topics, category | null, date_from, date_to, num_results
+    ▼
+discovery/retriever.py
+    │
+    ├─ PostgreSQL WHERE          category and/or date (null = no filter)
+    │       │
+    │       ├─ BM25              title + abstract vs joined topics
+    │       └─ Qdrant            SPECTER2 adhoc_query, restricted to those paper ids
+    │
+    └─ RRF                       score = Σ 1 / (60 + rank)  →  top 50
+            │
+            ▼
+discovery/reranker.py            cross-encoder/ms-marco-MiniLM-L-6-v2
+    │  query = joined topics (English keywords, not the raw user text)
+    │  document = title + abstract
+    │  → top num_results (default 5)
+    ▼
+discovery/summary_retrieval.py   Qwen3.5-2B, non-thinking
+    │  2–3 sentence summary, publication status, display card
+    ▼
+Paper list returned to the caller
+```
+
+Entry point:
+
+```powershell
+python -c "import asyncio; from discovery.discovery import discover; asyncio.run(discover('knowledge graph embedding 2020'))"
+```
+
+Or run the full smoke test:
+
+```powershell
+python test/test_discovery_full_pipeline.py
+```
+
+The QA layer (`question_answer/`) is separate. Discovery stops at a ranked, summarized paper list. Reading a chosen PDF and answering a question about it is the next stage.
+
 # Implementation (Store Data to PostgreSQL and Qdrant)
 1. Install [PostgreSQL](https://www.postgresql.org/download/) and [Docker Desktop](https://www.docker.com/products/docker-desktop/)
 2. Copy and paste ./db/schema.sql into PostgreSQL or run ./db/init_db.py to create table.
